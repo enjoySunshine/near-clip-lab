@@ -1404,3 +1404,129 @@ describe("Curve conversion guards and tension range", () => {
     }
   });
 });
+
+describe("Curve nearest point on a sling", () => {
+  // The sling bends through four points in order; the curve is the cubic, not
+  // its control polygon.
+  const sling = Group.fromArray([
+    [0, 0],
+    [0, 5],
+    [4, 5],
+    [8, 1],
+  ]);
+
+  const curve = (t: number) =>
+    Curve.bezierStep(new Pt(t ** 3, t * t, t, 1), sling);
+  const dist = (a: ArrayLike<number>, b: ArrayLike<number>) =>
+    Math.hypot(a[0] - b[0], a[1] - b[1]);
+
+  // Least distance to the cubic, by dense sampling then ternary refinement.
+  // Used only to cross-check the quoted four-decimal values in the test.
+  function nearest(at: number[]) {
+    const d2 = (t: number) => {
+      const p = curve(t);
+      return (p[0] - at[0]) ** 2 + (p[1] - at[1]) ** 2;
+    };
+    let best = 0;
+    let bestD = d2(0);
+    for (let i = 1; i <= 20000; i++) {
+      const d = d2(i / 20000);
+      if (d < bestD) {
+        bestD = d;
+        best = i / 20000;
+      }
+    }
+    let lo = Math.max(0, best - 1e-4);
+    let hi = Math.min(1, best + 1e-4);
+    for (let k = 0; k < 200; k++) {
+      const m1 = lo + (hi - lo) / 3;
+      const m2 = hi - (hi - lo) / 3;
+      if (d2(m1) < d2(m2)) hi = m2;
+      else lo = m1;
+    }
+    const t = (lo + hi) / 2;
+    return { t, point: curve(t), distance: Math.sqrt(d2(t)) };
+  }
+
+  // Point on the sling at the station's x, by bisection (x runs 0 to 8 here).
+  function atX(x: number) {
+    let lo = 0;
+    let hi = 1;
+    for (let k = 0; k < 200; k++) {
+      const mid = (lo + hi) / 2;
+      if (curve(mid)[0] < x) lo = mid;
+      else hi = mid;
+    }
+    return curve((lo + hi) / 2);
+  }
+
+  it("clamps each station to its own nearest point, not straight below", () => {
+    const cases = [
+      {
+        name: "甲",
+        at: [7, 4],
+        hook: [6.0621, 2.6323],
+        d: 1.6584,
+        below: [7.0, 1.918],
+        belowD: 2.082,
+      },
+      {
+        name: "乙",
+        at: [1, 4],
+        hook: [1.343, 3.4859],
+        d: 0.6181,
+        below: [1.0, 3.2052],
+        belowD: 0.7948,
+      },
+    ];
+
+    for (const c of cases) {
+      const n = nearest(c.at);
+      expect(n.point[0]).toBeCloseTo(c.hook[0], 3);
+      expect(n.point[1]).toBeCloseTo(c.hook[1], 3);
+      expect(n.distance).toBeCloseTo(c.d, 3);
+
+      const below = atX(c.at[0]);
+      expect(below[0]).toBeCloseTo(c.below[0], 3);
+      expect(below[1]).toBeCloseTo(c.below[1], 3);
+      const belowD = dist(below, c.at);
+      expect(belowD).toBeCloseTo(c.belowD, 3);
+
+      // the hook really is nearer than the point straight below
+      expect(belowD).toBeGreaterThan(n.distance);
+      // neither end of the sling is nearer than the hook
+      expect(dist(curve(0), c.at)).toBeGreaterThan(n.distance);
+      expect(dist(curve(1), c.at)).toBeGreaterThan(n.distance);
+    }
+
+    // The two hooks are different points; no compromise point in between.
+    const a = nearest([7, 4]).point;
+    const b = nearest([1, 4]).point;
+    expect(dist(a, b)).toBeGreaterThan(4);
+  });
+
+  it("leaves the step-sampled points and line lengths untouched", () => {
+    // Sampling by steps is unchanged: 10 steps per cubic segment.
+    const sampled = Curve.bezier(sling, 10);
+    expect(sampled).toHaveLength(11);
+    expect(values(sampled[0])).toEqual([0, 0]);
+    expect(values(sampled[10])).toEqual([8, 1]);
+
+    // Hook placement does not move any station, nor stretch the sling.
+    const lengths = Polygon.perimeter(sling, false).segments;
+    const before = values(lengths);
+    for (const at of [
+      [7, 4],
+      [1, 4],
+    ]) {
+      nearest(at);
+      atX(at[0]);
+    }
+    expect(values(Polygon.perimeter(sling, false).segments)).toEqual(before);
+
+    // Arbitrary straight-line length and polygon area are unchanged too.
+    expect(Line.magnitude(line([0, 0], [3, 4]))).toBe(5);
+    // the four bend points span a quad of area 28; hooks do not touch it
+    expect(Polygon.area(sling)).toBeCloseTo(28, 6);
+  });
+});
